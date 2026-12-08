@@ -3,78 +3,95 @@ name: 매일 스크리닝
 
 on:
   schedule:
-    # GitHub 예약 실행은 늦거나 빠질 때가 있어 여러 번 걸어둡니다.
-    # 최근 장 결과가 이미 만들어졌으면 뒤의 예약은 아무것도 하지 않고 끝납니다.
-    - cron: "10 7 * * 1-5"   # 월~금 07:10 UTC = 한국시간 16:10 (장 마감 후)
-    - cron: "40 7 * * 1-5"   # 한국시간 16:40 (예비)
-    - cron: "30 8 * * 1-5"   # 한국시간 17:30 (예비)
-    - cron: "0 10 * * 1-5"   # 한국시간 19:00 (예비)
-  workflow_dispatch:          # Actions 화면의 'Run workflow' 버튼으로 직접 실행
-  push:                       # 웹페이지(index.html)만 고쳤을 때는 스크리닝 없이 다시 올리기만
+    # GitHub 예약 실행은 몇 시간씩 늦거나 빠질 때가 많아, 장 마감 후 30분마다 걸어둡니다.
+    # (정각·30분은 GitHub가 붐벼 더 늦어지므로 17분·47분에 겁니다.)
+    # 웹사이트에 최근 장 결과가 이미 올라가 있으면 뒤의 예약은 10초 만에 아무것도 안 하고 끝납니다.
+    - cron: "17 7-14 * * 1-5"   # 월~금 한국시간 16:17, 17:17 ... 23:17
+    - cron: "47 7-14 * * 1-5"   # 월~금 한국시간 16:47, 17:47 ... 23:47
+  workflow_dispatch:            # Actions 화면의 'Run workflow' 버튼으로 직접 실행 (항상 새로 스크리닝)
+  push:                         # 웹페이지(index.html)만 고쳤을 때는 스크리닝 없이 다시 올리기만
     branches: [main]
     paths: ["docs/index.html"]
 
 permissions:
-  contents: write             # 결과 파일을 저장소에 저장
-  pages: write                # 웹사이트에 올리기
+  contents: write               # 결과 파일을 저장소에 저장
+  pages: write                  # 웹사이트에 올리기
   id-token: write
 
 concurrency:
   group: daily-screening
   cancel-in-progress: false
 
+env:
+  TZ: Asia/Seoul
+  SITE_DATA: https://gopkh0129.github.io/stock/data/latest.json
+
 jobs:
-  run:
+  # 1단계: 할 일 정하기 → 스크리닝 → 결과 저장 → 웹사이트 파일 묶기
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-    env:
-      TZ: Asia/Seoul
+    outputs:
+      mode: ${{ steps.check.outputs.mode }}
     steps:
       - name: 저장소 가져오기
         uses: actions/checkout@v4
 
-      - name: 오늘 이미 실행했는지 확인 (예비 예약용)
+      - name: 이번에 할 일 정하기
         id: check
-        # 결과 파일의 '기준일'(장 날짜)이 가장 최근 장 마감일과 같으면 건너뜁니다.
-        # 가장 최근 장 마감일: 평일 15:30 이후면 오늘, 그 전이나 주말이면 직전 평일.
+        # mode=full   : 새로 스크리닝하고 웹사이트에 올림
+        # mode=deploy : 저장소 결과는 최신인데 웹사이트만 옛날 것 → 다시 올리기만
+        # mode=skip   : 웹사이트가 이미 최신이거나 장중 → 아무것도 안 함
         run: |
-          base=$(python3 -c "import json;print(json.load(open('docs/data/latest.json'))['meta']['기준일'])" 2>/dev/null || echo "")
+          ev="${{ github.event_name }}"
+          read_base() { python3 -c "import json,sys;print(json.load(sys.stdin)['meta']['기준일'])" 2>/dev/null || echo ""; }
+          repo=$(read_base < docs/data/latest.json)
+          site=$(curl -fsSL --max-time 20 "$SITE_DATA?t=$(date +%s)" | read_base)
           last=$(python3 -c "
           import datetime as d
           n=d.datetime.now(); t=n.date()
           if n.weekday()>=5 or n.strftime('%H%M')<'1530': t-=d.timedelta(days=1)
           while t.weekday()>=5: t-=d.timedelta(days=1)
           print(t)")
-          echo "결과 기준일: $base / 최근 장 마감일: $last"
-          if [ "${{ github.event_name }}" = "schedule" ] && [ -n "$base" ] && [ -n "$last" ] && [[ ! "$base" < "$last" ]]; then
-            echo "최근 장 결과가 이미 있어 이번 예약은 건너뜁니다."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
+          now=$(date +%H%M); dow=$(date +%u)
+          echo "최근 장 마감일: $last / 저장소 결과: ${repo:-없음} / 웹사이트 결과: ${site:-확인 못함}"
+          mode=full
+          if [ "$ev" = "push" ]; then
+            mode=deploy
+          elif [ "$ev" = "schedule" ]; then
+            if [ "$dow" -le 5 ] && [ "$now" \> "0800" ] && [ "$now" \< "1540" ]; then
+              # 늦게 출발한 예약이 장중에 돌면 '덜 끝난 오늘 캔들'로 결과가 만들어지므로 건너뜁니다.
+              echo "장 운영 시간(08:00~15:40)이라 건너뜁니다."; mode=skip
+            elif [ -n "$site" ] && [[ ! "$site" < "$last" ]]; then
+              echo "웹사이트에 최근 장 결과가 이미 있어 건너뜁니다."; mode=skip
+            elif [ -n "$repo" ] && [[ ! "$repo" < "$last" ]]; then
+              echo "결과는 이미 만들어졌는데 웹사이트에 안 올라갔습니다. 다시 올리기만 합니다."; mode=deploy
+            fi
           fi
+          echo "이번 실행: $mode"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
 
       - name: 파이썬 준비
-        if: github.event_name != 'push' && steps.check.outputs.skip != 'true'
+        if: steps.check.outputs.mode == 'full'
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
 
       - name: 한글 글꼴 설치 (엑셀 속 차트용)
-        if: github.event_name != 'push' && steps.check.outputs.skip != 'true'
+        if: steps.check.outputs.mode == 'full'
         run: (sudo apt-get update -qq && sudo apt-get install -y -qq fonts-nanum) || echo "글꼴 설치 실패 - 계속 진행"
 
       - name: 필요한 프로그램 설치
-        if: github.event_name != 'push' && steps.check.outputs.skip != 'true'
+        if: steps.check.outputs.mode == 'full'
         run: pip install -r requirements.txt
 
       - name: 스크리닝 실행
-        if: github.event_name != 'push' && steps.check.outputs.skip != 'true'
+        if: steps.check.outputs.mode == 'full'
         run: python screener.py
 
       - name: 결과 저장
-        if: github.event_name != 'push' && steps.check.outputs.skip != 'true'
+        if: steps.check.outputs.mode == 'full'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -83,29 +100,61 @@ jobs:
             echo "바뀐 결과가 없습니다."
           else
             git commit -m "스크리닝 결과 $(date +'%Y-%m-%d')"
+            git pull --rebase origin main || true
             git push
           fi
 
       - name: 웹사이트 파일 준비
-        if: steps.check.outputs.skip != 'true'
+        if: steps.check.outputs.mode != 'skip'
         uses: actions/upload-pages-artifact@v3
         with:
           path: docs
 
+  # 2단계: 웹사이트에 올리기 (GitHub 안내대로 따로 떼어, 파일이 준비된 뒤 올림)
+  deploy:
+    needs: build
+    if: needs.build.outputs.mode != 'skip'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy_retry.outputs.page_url || steps.deploy_first.outputs.page_url }}
+    steps:
       - name: 웹사이트에 올리기
-        if: steps.check.outputs.skip != 'true'
-        id: deploy
+        id: deploy_first
+        continue-on-error: true   # GitHub 쪽 일시 오류가 잦아 한 번 실패하면 아래에서 다시 시도
         uses: actions/deploy-pages@v4
 
+      - name: 잠시 기다리기 (다시 올리기 전)
+        if: steps.deploy_first.outcome == 'failure'
+        run: sleep 60
+
+      - name: 웹사이트에 다시 올리기 (첫 시도 실패 시)
+        if: steps.deploy_first.outcome == 'failure'
+        id: deploy_retry
+        uses: actions/deploy-pages@v4
+
+  # 3단계: 텔레그램 알림 (성공이면 오늘 종목, 실패면 실패 알림)
+  notify:
+    needs: [build, deploy]
+    if: always() && github.event_name != 'push' && needs.build.outputs.mode != 'skip'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 저장소 가져오기 (방금 저장한 결과 포함)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
       - name: 텔레그램 알림
-        if: github.event_name != 'push' && steps.check.outputs.skip != 'true'
+        if: needs.build.result == 'success' && needs.deploy.result == 'success'
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python notify.py || echo "알림 전송 실패 - 계속 진행"
+        run: python3 notify.py || echo "알림 전송 실패 - 계속 진행"
 
       - name: 실패 알림
-        if: failure() && github.event_name != 'push'
+        if: needs.build.result != 'success' || needs.deploy.result != 'success'
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
