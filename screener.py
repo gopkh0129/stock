@@ -987,6 +987,9 @@ def main(out_dir="docs/data"):
     kst = datetime.timezone(datetime.timedelta(hours=9))
     now = datetime.datetime.now(kst)
     today = now.date()
+    if now.weekday() < 5 and now.strftime("%H%M") < "1540":
+        # 장중(또는 장 시작 전)에 실행하면 오늘 캔들이 덜 끝난 상태라, 어제까지의 완성된 캔들만 씁니다.
+        today -= datetime.timedelta(days=1)
     print("=" * 60)
     print(f"스윙 스크리너 (웹사이트용)  {now:%Y-%m-%d %H:%M} KST")
     print("=" * 60)

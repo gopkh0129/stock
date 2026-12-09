@@ -44,7 +44,8 @@ jobs:
         # mode=skip   : 웹사이트가 이미 최신이거나 장중 → 아무것도 안 함
         run: |
           ev="${{ github.event_name }}"
-          read_base() { python3 -c "import json,sys;print(json.load(sys.stdin)['meta']['기준일'])" 2>/dev/null || echo ""; }
+          # 기준일을 읽되, 그날 장 마감(15:30) 전에 만들어진 결과(덜 끝난 캔들)는 '없음'으로 봅니다.
+          read_base() { python3 -c "import json,sys;m=json.load(sys.stdin)['meta'];b=m['기준일'];print(b if m.get('생성시각','')>=b+' 15:30' else '')" 2>/dev/null || echo ""; }
           repo=$(read_base < docs/data/latest.json)
           site=$(curl -fsSL --max-time 20 "$SITE_DATA?t=$(date +%s)" | read_base)
           last=$(python3 -c "
