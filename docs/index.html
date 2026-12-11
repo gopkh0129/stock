@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
-<title>스윙스크리너 V1.1</title>
+<title>스윙스크리너 V2.0</title>
 <style>
   :root {
     --bg: #f6f7f9; --card: #ffffff; --text: #1d2330; --muted: #6b7280; --line: #e5e7eb;
@@ -128,6 +128,13 @@
   .vpa p { margin: 4px 0; font-size: 13.5px; }
   .vpa p b { color: var(--text); }
   .vpa .rule { color: var(--muted); font-size: 12.5px; border-top: 1px dashed var(--line); padding-top: 6px; margin-top: 8px; }
+  /* 눌림목 추적 */
+  td.wk { line-height: 1.25; }
+  td.wk small { display: block; font-size: 11.5px; }
+  td.wk.future { color: var(--muted); }
+  td.wk.lastwk { background: var(--accent-soft); }
+  .st { font-size: 11.5px; padding: 1px 7px; border-radius: 999px; background: var(--gray-soft); color: var(--muted); }
+  .st.on { background: var(--green-soft); color: var(--text); }
   @media (max-width: 600px) { th, td { padding: 7px 6px; font-size: 13px; } }
 </style>
 </head>
@@ -135,7 +142,7 @@
 <header>
   <div class="wrap toprow">
     <div>
-      <h1>스윙스크리너 V1.1</h1>
+      <h1>스윙스크리너 V2.0</h1>
       <div class="meta" id="meta">데이터 불러오는 중...</div>
     </div>
     <a class="btn primary" id="xlsx" href="#" download>엑셀 다운로드</a>
@@ -143,6 +150,7 @@
 </header>
 <nav class="wrap" id="tabs">
   <button data-tab="pick" class="on">눌림목 후보</button>
+  <button data-tab="track">눌림목 추적</button>
   <button data-tab="vpa" class="">VPA</button>
   <button data-tab="sector">업종 순위</button>
   <button data-tab="leader">업종 주도주</button>
@@ -178,6 +186,21 @@
       <h2>대시보드 <span class="hint" id="dashSub"></span></h2>
       <div class="tiles" id="dashTiles"></div>
       <div class="dash-grid" id="dashGrid"></div>
+    </div>
+  </section>
+
+  <section id="tab-track" hidden>
+    <div class="card">
+      <h2>눌림목 추적 <span class="hint" id="trackSub"></span></h2>
+      <p class="hint">눌림목 후보(기본 조건)에 <b>처음 오른 날</b>부터 <b>1주마다 종가</b>를 기록합니다. 매수금지 패턴(No Demand)은 뺐습니다.
+        매수가는 그날 기준 신호 캔들 고가 + 1호가이고, 아래 %는 <b>매수가 대비</b> 수익률입니다(실제로 매수가를 돌파했는지와 상관없이 계산).</p>
+      <div class="tiles" id="trackTiles"></div>
+      <div class="seg" id="trackSeg">
+        <button data-k="on" class="on">추적 중</button>
+        <button data-k="off">추적 끝</button>
+        <button data-k="all">전체</button>
+      </div>
+      <div class="tablewrap"><table id="trackTable"></table></div>
     </div>
   </section>
 
@@ -246,6 +269,10 @@
         <dd>최근 20거래일 평균 가격 대비 지금 가격. 1.05면 20일선보다 5% 위.</dd>
         <dt>거래량비 3일÷20일</dt>
         <dd>최근 3거래일 평균 거래량 ÷ 그 전 20거래일 평균. 0.5 이하면 거래가 평소의 절반 이하로 줄어든 상태(No Supply).</dd>
+        <dt>PSR (주가매출비율)</dt>
+        <dd>시가총액 ÷ 최근 4개 분기 매출 합계. 시가총액은 <b>기준일 종가</b> × 상장주식수로 직접 계산합니다(네이버 PSR 값을 쓰지 않음). 1이면 회사 몸값이 1년 매출과 같다는 뜻이고, 낮을수록 매출에 비해 싸게 거래되는 것입니다. 우선주와 매출 자료가 없는 종목은 "-"로 표시합니다.</dd>
+        <dt>눌림목 추적</dt>
+        <dd>눌림목 후보(기본 조건)에 처음 오른 종목을 8주 동안 1주마다 종가로 기록합니다. No Demand(매수금지)는 빼고, 같은 종목은 추적이 끝나기 전엔 다시 넣지 않습니다. 아직 오지 않은 주는 기록 예정일을 회색으로 보여줍니다.</dd>
         <dt>VPA 패턴·점수</dt>
         <dd>최근 5거래일 캔들이 No Supply/No Demand, Stopping Volume, Effort-Result 불일치/일치, Test Bar 중 무엇과 얼마나 비슷한지(0~1). 후보를 좁히는 참고용이고, 진입은 차트를 직접 보고 판단하세요.</dd>
       </dl>
@@ -363,6 +390,7 @@ function renderPick() {
     { k: "1개월 등락률(%)", t: "1개월", f: pct }, { k: "2주 등락률(%)", t: "2주", f: pct },
     { k: "20일선 이격", t: "20일선 이격", f: v => fmt(v, 3) },
     { k: "거래량비(3일/20일)", t: "거래량비", f: v => fmt(v, 2) },
+    { k: "PSR", t: "PSR", f: v => fmt(v, 2) },
     { k: "시가총액(억)", t: "시총(억)", f: v => fmt(v) },
   ], rows, { sortKey: "점수", onRow: openChart,
              emptyText: "조건을 모두 만족하는 종목이 없습니다. 위 숫자에서 가장 크게 줄어드는 조건을 완화해보세요." });
@@ -460,7 +488,8 @@ function renderDash(rows, ids = { card: "dashCard", sub: "dashSub", tiles: "dash
       <div class="row">
         <div><span class="nm">${esc(r["종목명"])}</span><span class="cd">${esc(r["종목코드"])}</span>
           <div class="sec">${esc(r["업종명"])} ${badges(r["업종 신호"])}</div></div>
-        <div><div class="px">${fmt(last)}원</div><div class="chg"><span class="meta">전일</span> ${pct(chg === null ? null : Math.round(chg * 100) / 100)}</div></div>
+        <div><div class="px">${fmt(last)}원</div><div class="chg"><span class="meta">전일</span> ${pct(chg === null ? null : Math.round(chg * 100) / 100)}</div>
+          <div class="chg"><span class="meta">PSR</span> ${fmt(r["PSR"], 2)}</div></div>
       </div>
       ${spark(c, r["매칭일"], plan)}
       <div class="pat"><span>${esc(r["패턴"] || "-")} <span class="ptag ${kind}">${KIND_LABEL[kind]}</span></span></div>
@@ -469,6 +498,63 @@ function renderDash(rows, ids = { card: "dashCard", sub: "dashSub", tiles: "dash
     </div>`;
   }).join("");
   $(ids.grid).querySelectorAll(".dcard").forEach(el => el.onclick = () => openChart(sorted[+el.dataset.i]));
+}
+
+/* ---------- 눌림목 추적 ---------- */
+let trackKey = "on";
+function renderTrack() {
+  const T = DATA.tracking || { items: [] }, N = T["추적_주수"] || 8;
+  const all = T.items || [];
+  const on = all.filter(it => it["상태"] === "추적 중");
+  const lastRec = it => { const w = it["주간"] || []; return w.length ? w[w.length - 1] : null; };
+  const rets = all.map(it => { const w = lastRec(it); return w ? (w["종가"] / it["매수가"] - 1) * 100 : null; }).filter(v => v !== null);
+  const up = rets.filter(v => v >= 0).length;
+  const avg = rets.length ? rets.reduce((a, b) => a + b, 0) / rets.length : null;
+  $("trackSub").textContent = `· ${N}주 동안 기록 · 기준일 ${T["기준일"] || "-"}`;
+  $("trackTiles").innerHTML = [
+    ["추적 중", `${on.length}종목`, `추적 끝 ${all.length - on.length}종목`],
+    ["매수가 위에 있는 종목", rets.length ? `${up} / ${rets.length}` : "-", "가장 최근 주간 기록 기준"],
+    ["평균 수익률", avg === null ? "-" : `<span class="${avg > 0 ? "pos" : avg < 0 ? "neg" : ""}">${avg > 0 ? "+" : ""}${fmt(avg, 1)}%</span>`, "매수가 대비, 가장 최근 주간 기록"],
+  ].map(([k, v, s]) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join("");
+  const items = trackKey === "on" ? on : trackKey === "off" ? all.filter(it => it["상태"] !== "추적 중") : all;
+  const rows = items.map(it => {
+    const r = { ...it, "_w": {} };
+    (it["주간"] || []).forEach(w => r["_w"][w["주"]] = w);
+    for (let k = 1; k <= N; k++) {
+      const w = r["_w"][k];
+      r[`w${k}`] = w ? (w["종가"] / it["매수가"] - 1) * 100 : null;
+    }
+    const lw = lastRec(it);
+    r["최근"] = lw ? (lw["종가"] / it["매수가"] - 1) * 100 : null;
+    r["현재"] = it["현재가"] ? (it["현재가"] / it["매수가"] - 1) * 100 : null;
+    return r;
+  });
+  const wkCell = (k) => (v, r) => {
+    const w = r["_w"][k];
+    if (!w) {
+      const due = new Date(r["후보일"]); due.setDate(due.getDate() + 7 * k);
+      return `<span class="meta">${due.toISOString().slice(5, 10).replace("-", "/")}</span>`;
+    }
+    const p = Math.round(v * 10) / 10;
+    return `${fmt(w["종가"])}<small class="${p > 0 ? "pos" : p < 0 ? "neg" : ""}">${p > 0 ? "+" : ""}${fmt(p, 1)}%</small>`;
+  };
+  const cols = [
+    { k: "종목명", t: "종목", l: 1, f: (v, r) => `<b>${esc(v)}</b> <span class="meta">${esc(r["종목코드"])}</span><br><span class="meta">${esc(r["업종명"] || "")}</span>` },
+    { k: "후보일", t: "후보일", f: (v, r) => `${esc(v)}<br><span class="st ${r["상태"] === "추적 중" ? "on" : ""}">${esc(r["상태"])}</span>` },
+    { k: "패턴", t: "패턴", l: 1 },
+    { k: "매수가", t: "매수가", f: v => `<b style="color:var(--accent)">${fmt(v)}</b>` },
+    { k: "현재", t: "현재가", f: (v, r) => r["현재가"] && r["상태"] === "추적 중"
+        ? `${fmt(r["현재가"])}<small class="${v > 0 ? "pos" : v < 0 ? "neg" : ""}">${v > 0 ? "+" : ""}${fmt(v, 1)}%</small>` : "-" },
+  ];
+  for (let k = 1; k <= N; k++) cols.push({ k: `w${k}`, t: `${k}주`, f: wkCell(k) });
+  renderTable($("trackTable"), cols, rows, {
+    sortKey: "후보일", onRow: r => { if (DATA.candles[r["종목코드"]]) openChart(r); },
+    emptyText: trackKey === "off" ? "추적이 끝난 종목이 아직 없습니다." : "추적 중인 종목이 없습니다.",
+  });
+  $("trackTable").querySelectorAll("tbody tr").forEach(tr => tr.querySelectorAll("td").forEach((td, i) => {
+    if (i >= 4) td.classList.add("wk");
+    if (i === 4) td.classList.add("lastwk");
+  }));
 }
 
 /* ---------- 업종 순위 ---------- */
@@ -522,6 +608,7 @@ function renderVpa() {
     { k: "1개월 등락률(%)", t: "1개월", f: pct }, { k: "2주 등락률(%)", t: "2주", f: pct },
     { k: "현재가", t: "현재가", f: v => fmt(v) }, { k: "20일선 이격", t: "이격", f: v => fmt(v, 3) },
     { k: "거래량비(3일/20일)", t: "거래량비", f: v => fmt(v, 2) },
+    { k: "PSR", t: "PSR", f: v => fmt(v, 2) },
     { k: "시가총액(억)", t: "시총(억)", f: v => fmt(v) },
   ], rows, { sortKey: "점수", onRow: openChart, emptyText: "기준 이상인 종목이 없습니다." });
   renderDash(rows, { card: "vDashCard", sub: "vDashSub", tiles: "vDashTiles", grid: "vDashGrid" });
@@ -541,8 +628,15 @@ function renderAll() {
     { k: "현재가", t: "현재가", f: v => fmt(v) }, { k: "20일선", t: "20일선", f: v => fmt(v) },
     { k: "20일선 이격", t: "이격", f: v => fmt(v, 3) }, { k: "거래량비(3일/20일)", t: "거래량비", f: v => fmt(v, 2) },
     { k: "패턴", t: "VPA 패턴", l: 1 }, { k: "점수", t: "점수", f: v => fmt(v, 2) },
+    { k: "PSR", t: "PSR", f: v => fmt(v, 2) },
     { k: "시가총액(억)", t: "시총(억)", f: v => fmt(v) },
   ], rows, { sortKey: "종목RS", onRow: openChart });
+}
+
+function psrText(s) {
+  if (s["PSR"] === null || s["PSR"] === undefined) return "-";
+  const p = (DATA.psr || {})[s["종목코드"]];
+  return `${fmt(s["PSR"], 2)} <span class="meta">(매출 ${fmt(s["4분기 매출(억)"])}억${p ? " · " + esc(p["분기"]) : ""})</span>`;
 }
 
 /* ---------- 차트 ---------- */
@@ -557,6 +651,7 @@ function openChart(row) {
     ["1개월", pct(s["1개월 등락률(%)"])], ["2주", pct(s["2주 등락률(%)"])],
     ["현재가", fmt(s["현재가"])], ["20일선", fmt(s["20일선"])], ["이격", fmt(s["20일선 이격"], 3)],
     ["거래량비", fmt(s["거래량비(3일/20일)"], 2)], ["시총(억)", fmt(s["시가총액(억)"])],
+    ["PSR", psrText(s)],
   ];
   const plan = pricePlan(s, c);
   if (plan) info.push(["매수가", fmt(plan.buy)], ["손절가", `${fmt(plan.stop)} (-${plan.riskPct.toFixed(1)}%)`],
@@ -703,6 +798,11 @@ document.querySelectorAll("#leaderSeg button").forEach(b => b.onclick = () => {
   leaderKey = b.dataset.k; $("leaderTable")._sort = null; renderLeader();
 });
 
+document.querySelectorAll("#trackSeg button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("#trackSeg button").forEach(x => x.classList.toggle("on", x === b));
+  trackKey = b.dataset.k; renderTrack();
+});
+
 renderVpaGuide();
 
 /* ---------- 시작 ---------- */
@@ -719,7 +819,7 @@ fetch("data/latest.json", { cache: "no-store" })
     $("search").addEventListener("input", renderAll);
     [...new Set(d.stocks.map(s => s["패턴"]).filter(Boolean))].sort().forEach(p => $("v_pat").insertAdjacentHTML("beforeend", `<option>${esc(p)}</option>`));
     ["v_min", "v_srs"].forEach(id => $(id).addEventListener("input", renderVpa)); ["v_pat", "v_sig"].forEach(id => $(id).addEventListener("change", renderVpa));
-    renderPick(); renderVpa(); renderSector(); renderLeader(); renderAll();
+    renderPick(); renderTrack(); renderVpa(); renderSector(); renderLeader(); renderAll();
   })
   .catch(err => {
     $("meta").textContent = "데이터를 불러오지 못했습니다. 아직 첫 자동 실행 전이거나, 파일을 컴퓨터에서 바로 연 경우입니다 (웹 주소로 열어주세요).";

@@ -15,6 +15,8 @@
 =======================================================================
 """
 
+VERSION = "V2.0"
+
 # ======================= 설정 (필요하면 바꾸세요) =======================
 VPA_대상 = "전부"   # VPA로 볼 종목: "전부"(1개월+2주 리더 합침) / "1개월" / "2주"
 VPA_차트수 = 5       # 차트를 그릴 VPA 점수 상위 종목 수
@@ -33,6 +35,7 @@ VPA_후보 = "전체"     # "전체": 시총 조건을 통과한 전 종목에�
 # =======================================================================
 
 import io
+import json
 import os
 import re
 import time
@@ -51,6 +54,7 @@ import matplotlib.font_manager as fm
 from matplotlib.patches import Rectangle
 
 import openpyxl
+import tracker
 from openpyxl.drawing.image import Image as XLImage
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
@@ -399,6 +403,196 @@ def get_stock_metrics(code, fetch_from, month_from, todate):
         if base20 and base20 > 0:
             out["거래량비(3일/20일)"] = round(float(vol.iloc[-3:].mean() / base20), 2)
     return out if out["1개월"] is not None else None
+
+
+# ---------------------------------------------------------------------
+# 4. PSR (V2.0): 기준일 종가 기준 시가총액 ÷ 직전 4분기 매출 합계
+#   네이버에 표시되는 PSR은 당일 주가를 바로 반영하지 않아서 직접 계산한다.
+#   - 시가총액 = 상장주식수 × 기준일 종가 (주식수를 못 구하면 조회 시점 시가총액)
+#   - 매출 = 실제로 발표된 최근 4개 분기 매출의 합 (예상치(E)는 쓰지 않음)
+#   - 우선주는 회사 전체 매출과 짝이 맞지 않아 표시하지 않음
+#   매출 자료는 docs/data/revenue_cache.json 에 저장해 두고, 조회가 실패하면 저장본을 씀
+# ---------------------------------------------------------------------
+REV_CACHE_PATH = "docs/data/revenue_cache.json"
+REV_CACHE_DAYS = 120          # 저장본을 대신 쓸 수 있는 최대 기간(일)
+REV_ROW_NAMES = ["매출액", "매출액(수익)", "영업수익", "순영업수익", "보험수익", "수익(매출액)"]
+
+
+def _num_kr(v):
+    """'1,234' / '-1,234.5' / '-' 같은 글자를 숫자로"""
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return None if pd.isna(v) else float(v)
+    t = str(v).replace(",", "").replace(" ", "")
+    try:
+        return float(t)
+    except ValueError:
+        return None
+
+
+def _qkey(label):
+    """'2025.09.', '202509', '2025/09' → 202509 (분기 끝 달). 예상치 표시가 있으면 None"""
+    s = str(label)
+    if "E" in s.upper() or "예상" in s:
+        return None
+    m = re.search(r"(20\d\d)\D?(\d\d)", s)
+    return int(m.group(1)) * 100 + int(m.group(2)) if m else None
+
+
+def _last4(pairs):
+    """[(202509, 매출), ...] 중 가장 최근 4개 분기가 연속이면 돌려줌"""
+    pairs = sorted((k, v) for k, v in pairs if k and v is not None)
+    if len(pairs) < 4:
+        return None
+    last = pairs[-4:]
+    idx = [(k // 100) * 4 + (k % 100 - 1) // 3 for k, _ in last]
+    if idx != list(range(idx[0], idx[0] + 4)):
+        return None
+    return last
+
+
+def _find_finance(obj):
+    if isinstance(obj, dict):
+        if "trTitleList" in obj and "rowList" in obj:
+            return obj
+        for v in obj.values():
+            r = _find_finance(v)
+            if r:
+                return r
+    elif isinstance(obj, list):
+        for v in obj:
+            r = _find_finance(v)
+            if r:
+                return r
+    return None
+
+
+def _rev_naver_api(code):
+    """네이버 증권 분기 실적 (JSON, 단위 억원)"""
+    fi = _find_finance(_naver_get(f"{NAVER_API}/stock/{code}/finance/quarter"))
+    if not fi:
+        return None
+    titles = [t for t in fi.get("trTitleList") or []
+              if str(t.get("isConsensus", "N")).upper() != "Y"]
+    rows = {str(r.get("title", "")).strip(): r for r in fi.get("rowList") or []}
+    name = next((n for n in REV_ROW_NAMES if n in rows), None)
+    if not name:
+        return None
+    cols = rows[name].get("columns") or {}
+    pairs = []
+    for t in titles:
+        key = t.get("key") or t.get("title")
+        cell = cols.get(t.get("key")) or {}
+        pairs.append((_qkey(t.get("title") or key), _num_kr(cell.get("value") if isinstance(cell, dict) else cell)))
+    last = _last4(pairs)
+    return (last, name) if last else None
+
+
+def _rev_naver_html(code):
+    """예비: 네이버 금융 종목 메인의 '기업실적분석' 표 (단위 억원)"""
+    res = requests.get(f"https://finance.naver.com/item/main.naver?code={code}", headers=HEADERS, timeout=10)
+    res.encoding = res.apparent_encoding or "euc-kr"
+    for t in pd.read_html(io.StringIO(res.text), match="매출액"):
+        if not isinstance(t.columns, pd.MultiIndex):
+            continue
+        label_col = t.columns[0]
+        q_cols = [c for c in t.columns if "분기" in str(c[0])]
+        for name in REV_ROW_NAMES:
+            hit = t[t[label_col].astype(str).str.strip() == name]
+            if len(hit) and q_cols:
+                r = hit.iloc[0]
+                last = _last4([(_qkey(c[1]), _num_kr(r[c])) for c in q_cols])
+                if last:
+                    return last, name
+    return None
+
+
+def _fetch_revenue(code):
+    for fn in (_rev_naver_api, _rev_naver_html):
+        try:
+            r = fn(code)
+        except Exception:
+            r = None
+        if r:
+            last, name = r
+            return {"분기": [k for k, _ in last], "매출": [v for _, v in last],
+                    "TTM": round(sum(v for _, v in last), 1), "항목": name}
+    return None
+
+
+def get_revenues(codes, today):
+    """종목별 직전 4분기 매출 합계(억원). 새로 받고, 실패한 종목은 저장본으로 채움"""
+    try:
+        with open(REV_CACHE_PATH, encoding="utf-8") as f:
+            cache = json.load(f)
+    except Exception:
+        cache = {}
+    fresh = 0
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        fmap = {ex.submit(_fetch_revenue, c): c for c in codes}
+        for f in as_completed(fmap):
+            r = f.result()
+            if r:
+                cache[fmap[f]] = {**r, "조회일": today.isoformat()}
+                fresh += 1
+    limit = (today - datetime.timedelta(days=REV_CACHE_DAYS)).isoformat()
+    out = {c: cache[c] for c in codes if c in cache and cache[c].get("조회일", "") >= limit}
+    print(f"    매출 자료: 새로 조회 {fresh}개, 저장본 사용 {len(out) - fresh}개, 없음 {len(codes) - len(out)}개")
+    try:
+        with open(REV_CACHE_PATH, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False, separators=(",", ":"))
+    except Exception as e:
+        print(f"    매출 저장본 쓰기 실패: {e}")
+    return out
+
+
+def get_share_counts():
+    """상장주식수 (FinanceDataReader 상장목록). 실패하면 빈 dict"""
+    try:
+        lst = fdr.StockListing("KRX")
+        ccol = "Code" if "Code" in lst.columns else "Symbol"
+        if "Stocks" not in lst.columns:
+            return {}
+        return {c: float(s) for c, s in zip(lst[ccol].astype(str).str.zfill(6), lst["Stocks"])
+                if pd.notna(s) and s > 0}
+    except Exception as e:
+        print(f"    상장주식수 조회 실패: {e}")
+        return {}
+
+
+def add_psr(all_df, today):
+    """전 종목 표에 'PSR', '4분기 매출(억)' 열을 붙인다"""
+    print("\n  PSR 계산 중... (직전 4분기 매출 조회, 1~2분 소요)")
+    codes = [c for c in all_df["종목코드"] if str(c).endswith("0")]   # 우선주 제외
+    revs = get_revenues(codes, today)
+    shares = get_share_counts()
+    psr, ttm = [], []
+    used_shares = 0
+    for code, price in zip(all_df["종목코드"], all_df["현재가"]):
+        rv = revs.get(code)
+        cap = None
+        if code in shares and price:
+            cap = shares[code] * float(price) / 1e8
+            used_shares += 1
+        elif MARKET_CAP.get(code):
+            cap = MARKET_CAP[code]
+        if rv and rv["TTM"] > 0 and cap:
+            psr.append(round(cap / rv["TTM"], 2))
+            ttm.append(round(rv["TTM"]))
+        else:
+            psr.append(None)
+            ttm.append(round(rv["TTM"]) if rv else None)
+    out = all_df.copy()
+    pos = list(out.columns).index("시가총액(억)") + 1
+    out.insert(pos, "PSR", psr)
+    out.insert(pos + 1, "4분기 매출(억)", ttm)
+    ok = out["PSR"].notna().sum()
+    print(f"    PSR 계산: {ok}/{len(out)}개 종목 (주식수×종가로 시총 계산 {used_shares}개)"
+          + (f", 중앙값 {out['PSR'].median():.2f}" if ok else ""))
+    return out, {c: {"분기": f"{revs[c]['분기'][0] // 100}.{revs[c]['분기'][0] % 100:02d}~"
+                         f"{revs[c]['분기'][-1] // 100}.{revs[c]['분기'][-1] % 100:02d}",
+                     "항목": revs[c]["항목"]} for c in revs}
 
 
 # ---------------------------------------------------------------------
@@ -893,7 +1087,7 @@ def run_vpa_stage(leader_df, recent_df, all_df):
     rows = []
     for _, c in cand.iterrows():
         code = c["종목코드"]
-        base = {k: c[k] for k in ["종목코드", "종목명", "업종명", "업종RS(1개월)", "업종 신호", "시가총액(억)", "종목RS"]}
+        base = {k: c.get(k) for k in ["종목코드", "종목명", "업종명", "업종RS(1개월)", "업종 신호", "시가총액(억)", "PSR", "종목RS"]}
         base.update({"패턴": None, "점수": None, "매칭일": None})
         base.update({k: c[k] for k in ["1개월 등락률(%)", "2주 등락률(%)", "현재가", "20일선",
                                        "20일선 이격", "거래량비(3일/20일)"]})
@@ -905,7 +1099,7 @@ def run_vpa_stage(leader_df, recent_df, all_df):
                          "매칭일": matched_date.strftime("%Y-%m-%d")})
         rows.append(base)
 
-    cols = ["종목코드", "종목명", "업종명", "업종RS(1개월)", "업종 신호", "시가총액(억)", "종목RS", "패턴", "점수", "매칭일",
+    cols = ["종목코드", "종목명", "업종명", "업종RS(1개월)", "업종 신호", "시가총액(억)", "PSR", "종목RS", "패턴", "점수", "매칭일",
             "1개월 등락률(%)", "2주 등락률(%)", "현재가", "20일선", "20일선 이격", "거래량비(3일/20일)"]
     vpa_df = pd.DataFrame(rows, columns=cols).sort_values("점수", ascending=False, na_position="last").reset_index(drop=True)
     vpa_df.insert(0, "순위", range(1, len(vpa_df) + 1))
@@ -928,9 +1122,6 @@ def run_vpa_stage(leader_df, recent_df, all_df):
 # ---------------------------------------------------------------------
 # 웹페이지용 데이터 내보내기
 # ---------------------------------------------------------------------
-import json
-
-
 def _clean(v):
     """JSON에 넣을 수 있게 NaN/넘파이 숫자를 정리"""
     if v is None:
@@ -982,6 +1173,44 @@ def candles_for(code, n=40):
     }
 
 
+def _price_series(code, start):
+    """눌림목 추적용 종가: 받아 둔 시세에 후보일이 들어 있으면 그대로, 아니면 새로 조회"""
+    df = PRICE_CACHE.get(code)
+    if df is None or df.empty or df.index[0].strftime("%Y-%m-%d") > start:
+        try:
+            df = fdr.DataReader(code, start)
+        except Exception:
+            return None
+    if df is None or df.empty:
+        return None
+    return {d.strftime("%Y-%m-%d"): float(v) for d, v in df["Close"].items() if pd.notna(v)}
+
+
+def add_tracking_sheet(wb, state):
+    n = state.get("추적_주수", tracker.추적_주수)
+    rows = []
+    for it in state.get("items", []):
+        row = {"상태": it.get("상태"), "후보일": it["후보일"], "종목코드": it["종목코드"], "종목명": it["종목명"],
+               "업종명": it.get("업종명"), "패턴": it.get("패턴"), "매수가": it["매수가"]}
+        weeks = {w["주"]: w for w in it.get("주간", [])}
+        for k in range(1, n + 1):
+            w = weeks.get(k)
+            row[f"{k}주 종가"] = w["종가"] if w else None
+            row[f"{k}주 수익률(%)"] = round((w["종가"] / it["매수가"] - 1) * 100, 1) if w else None
+        row["현재가"] = it.get("현재가")
+        rows.append(row)
+    ws = wb.create_sheet("눌림목 추적")
+    df = pd.DataFrame(rows)
+    if df.empty:
+        ws.cell(row=1, column=1, value="아직 추적 중인 종목이 없습니다.")
+        return
+    _write_table(ws, df, [9, 11, 9, 16, 18, 18, 10] + [10, 9] * n + [10])
+    ws.cell(row=len(df) + 3, column=2,
+            value=f"후보일: 눌림목 후보(기본 조건)에 처음 오른 날, No Demand 제외  |  매수가: 신호 캔들 고가 + 1호가  |  "
+                  f"N주 종가: 후보일 + 7×N일의 종가(휴장이면 그 전 거래일)  |  수익률: 매수가 대비"
+            ).font = Font(name="Arial", size=9, italic=True, color="808080")
+
+
 def main(out_dir="docs/data"):
     os.makedirs(out_dir, exist_ok=True)
     kst = datetime.timezone(datetime.timedelta(hours=9))
@@ -995,25 +1224,26 @@ def main(out_dir="docs/data"):
     print("=" * 60)
 
     sector_df, leader_df, recent_df, all_df, source_label, month_from, todate = run_sector_stage(today)
+    try:
+        all_df, psr_info = add_psr(all_df, today)
+    except Exception as e:   # PSR이 실패해도 나머지 결과는 그대로 만든다
+        print(f"  ! PSR 계산 실패 (나머지는 계속): {e}")
+        all_df = all_df.copy()
+        pos = list(all_df.columns).index("시가총액(억)") + 1
+        all_df.insert(pos, "PSR", None)
+        all_df.insert(pos + 1, "4분기 매출(억)", None)
+        psr_info = {}
     vpa_df, chart_paths, vpa_note = run_vpa_stage(leader_df, recent_df, all_df)
 
-    # 엑셀 (Colab 통합본과 같은 시트 구성)
-    wb = openpyxl.Workbook()
-    add_sector_sheets(wb, sector_df, leader_df, recent_df, source_label, month_from, todate)
-    wb["업종별 리더종목"].title = "업종별 리더종목(1개월)"
-    add_vpa_sheets(wb, vpa_df, chart_paths, VPA_차트수, vpa_note)
-    ws6 = wb.create_sheet("전종목 지표")
-    _write_table(ws6, all_df, [10, 16, 20, 8, 10, 18, 12, 11, 11, 11, 11, 11, 11, 14])
+    # 웹페이지용 데이터
+    print("\n웹페이지용 데이터 정리 중...")
     xlsx_name = "swing_latest.xlsx"
-    wb.save(os.path.join(out_dir, xlsx_name))
-
-    # 웹페이지용 JSON
-    print("\n웹페이지용 데이터 저장 중...")
     stocks = score_all_vpa(all_df)
     last_days = [df.index[-1] for df in PRICE_CACHE.values() if df is not None and len(df)]
     base_day = max(last_days).strftime("%Y-%m-%d") if last_days else todate  # 마지막 거래일
     data = {
         "meta": {
+            "버전": VERSION,
             "기준일": base_day, "생성시각": now.strftime("%Y-%m-%d %H:%M"), "1개월시작": month_from,
             "업종출처": source_label, "대상종목": CAP_NOTE, "엑셀": f"data/{xlsx_name}",
             "기본조건": {
@@ -1027,7 +1257,27 @@ def main(out_dir="docs/data"):
         "leaders2w": _records(recent_df),
         "stocks": _records(stocks),
         "candles": {code: candles_for(code) for code in stocks["종목코드"]},
+        "psr": psr_info,
     }
+
+    # 눌림목 추적 (후보에 처음 오른 종목의 주간 종가)
+    try:
+        state = tracker.update(data, _price_series)
+    except Exception as e:
+        print(f"  ! 눌림목 추적 실패 (나머지는 계속): {e}")
+        state = tracker.load()
+    data["tracking"] = state
+
+    # 엑셀 (Colab 통합본과 같은 시트 구성 + 눌림목 추적)
+    wb = openpyxl.Workbook()
+    add_sector_sheets(wb, sector_df, leader_df, recent_df, source_label, month_from, todate)
+    wb["업종별 리더종목"].title = "업종별 리더종목(1개월)"
+    add_vpa_sheets(wb, vpa_df, chart_paths, VPA_차트수, vpa_note)
+    ws6 = wb.create_sheet("전종목 지표")
+    _write_table(ws6, all_df, [10, 16, 20, 8, 10, 18, 12, 8, 12, 11, 11, 11, 11, 11, 11, 14])
+    add_tracking_sheet(wb, state)
+    wb.save(os.path.join(out_dir, xlsx_name))
+
     path = os.path.join(out_dir, "latest.json")
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
