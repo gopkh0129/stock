@@ -819,7 +819,9 @@ fetch("data/latest.json", { cache: "no-store" })
     $("search").addEventListener("input", renderAll);
     [...new Set(d.stocks.map(s => s["패턴"]).filter(Boolean))].sort().forEach(p => $("v_pat").insertAdjacentHTML("beforeend", `<option>${esc(p)}</option>`));
     ["v_min", "v_srs"].forEach(id => $(id).addEventListener("input", renderVpa)); ["v_pat", "v_sig"].forEach(id => $(id).addEventListener("change", renderVpa));
-    renderPick(); renderTrack(); renderVpa(); renderSector(); renderLeader(); renderAll();
+    renderPick(); renderTrack(); renderVpa();
+    if (!d.tracking) fetch("data/tracking.json", { cache: "no-store" }).then(r => r.ok ? r.json() : null)
+      .then(t => { if (t) { DATA.tracking = t; renderTrack(); } }).catch(() => {}); renderSector(); renderLeader(); renderAll();
   })
   .catch(err => {
     $("meta").textContent = "데이터를 불러오지 못했습니다. 아직 첫 자동 실행 전이거나, 파일을 컴퓨터에서 바로 연 경우입니다 (웹 주소로 열어주세요).";
